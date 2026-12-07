@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Lightning Craft Launcher (LCL) V1.0.1 单文件版（标准库 tkinter 界面）"""
 import sys, os, json, re, shlex, shutil, subprocess, threading, queue, weakref, time, traceback
-import importlib, importlib.util, importlib.machinery, webbrowser, math, urllib.parse
+import importlib, importlib.util, importlib.machinery, webbrowser, urllib.parse
 from datetime import datetime
 
 # ============ 隐藏启动器自身的控制台窗口（Windows） ============
@@ -1707,7 +1707,6 @@ _EN = {
     "跟随全局": "Follow global",
     "启用并自定义": "Enable and customize",
     "禁用": "Disabled",
-    "模组/整合包，%d 个模组": "Mods/modpack, %d mods",
     "自动建议：-Xms%s -Xmx%s（%s）": "Suggested: -Xms%s -Xmx%s (%s)",
     "最大堆超过物理内存（%d GB），无法保存。":
         "Maximum heap exceeds physical memory (%d GB); cannot save.",
@@ -1847,7 +1846,6 @@ _EN = {
     "当前版本：v%s  →  最新版本：v%s": "Current: v%s  →  Latest: v%s",
     "（该版本没有填写更新说明）": "(This release has no notes.)",
     "立即更新": "Update now",
-    "稍后": "Later",
     "正在下载更新 ...": "Downloading update ...",
     "正在下载更新 ... %d%%（%.1f / %.1f MB）":
         "Downloading update ... %d%% (%.1f / %.1f MB)",
@@ -2067,9 +2065,17 @@ def ensure_libraries_dir(mc_dir):
     return link
 
 
+def instance_game_dir(mc_dir, version):
+    """版本实际使用的游戏目录；整合包实例与普通版本均按版本隔离。"""
+    mp = (load_config().get("modpack_instances") or {}).get(version) or {}
+    if mp.get("dir"):
+        return os.path.join(mc_dir, mp["dir"])
+    return os.path.join(mc_dir, "versions", version)
+
+
 def version_mods_dir(mc_dir, version):
-    """某个版本的 Mod 目录：<mc>/versions/<version>/mods。"""
-    return os.path.join(mc_dir, "versions", version, "mods")
+    """某个版本的 Mod 目录，必须与启动时的 gameDirectory 一致。"""
+    return os.path.join(instance_game_dir(mc_dir, version), "mods")
 
 
 def ensure_minecraft_dir():
@@ -2083,21 +2089,27 @@ def ensure_minecraft_dir():
 
 
 def _version_java_info(v):
-    """读取已安装版本 JSON 里的 javaVersion（majorVersion, component）。"""
-    try:
-        if not v or os.path.basename(v) != v:
-            return None, ""
-        mc = load_config().get("minecraft_directory") or DEFAULT_CONFIG["minecraft_directory"]
-        p = os.path.join(mc, "versions", v, v + ".json")
-        if not os.path.isfile(p):
-            return None, ""
-        with open(p, "r", encoding="utf-8") as f:
-            jv = json.load(f).get("javaVersion") or {}
+    """沿 inheritsFrom 链读取版本 JSON 里的 javaVersion。"""
+    mc = load_config().get("minecraft_directory") or DEFAULT_CONFIG["minecraft_directory"]
+    vr = os.path.join(mc, "versions")
+    name, seen = v, set()
+    for _ in range(6):
+        if not name or os.path.basename(name) != name or name in seen:
+            break
+        seen.add(name)
+        p = os.path.join(vr, name, name + ".json")
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            break
+        jv = data.get("javaVersion") or {}
         maj = jv.get("majorVersion")
         if isinstance(maj, int) and maj > 0:
             return maj, (jv.get("component") or "")
-    except Exception:
-        pass
+        name = data.get("inheritsFrom")
+        if not name:
+            break
     return None, ""
 
 
@@ -2860,13 +2872,10 @@ def _track_stream(resp):
         _ACTIVE_STREAMS.add(resp)
 
 
-def interrupt_active_downloads():
-    """取消下载：关闭正在读取的响应并阻止新请求，避免卡在「正在取消」。
-
-    r.close() 在极端情况下可能等待套接字收尾，放到后台线程执行，
-    保证点「取消下载」时界面线程不会被网络操作阻塞。
-    """
-    _download_cancelled.set()
+def interrupt_active_downloads(global_cancel=True):
+    """关闭正在读取的响应；global_cancel=False 时仅打断当前任务。"""
+    if global_cancel:
+        _download_cancelled.set()
     with _ACTIVE_LOCK:
         responses = list(_ACTIVE_STREAMS)
         _ACTIVE_STREAMS.clear()
@@ -3141,8 +3150,8 @@ def _run_neo_installer(jar_path, java, mc_dir):
             cwd=os.path.dirname(jar_path), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", startupinfo=si, timeout=900, **kwargs)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("NeoForge 安装器运行超时（15 分钟）")
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("NeoForge 安装器运行超时（15 分钟）") from e
     out = proc.stdout or ""
     if proc.returncode != 0:
         tail = "\n".join(out.strip().splitlines()[-12:])
@@ -3680,6 +3689,9 @@ def build_advanced_plan(version, mc_dir, java_path=""):
         else:
             auto_mem = compute_auto_memory(version, mc_dir, java_path)
             xms_mb, xmx_mb = auto_mem["xms"], auto_mem["xmx"]
+        if xmx_mb > 0 and xms_mb > xmx_mb:
+            warns.append(_t("初始堆大于最大堆，已把 Xms 调整为与 Xmx 相同。"))
+            xms_mb = xmx_mb
         if xmx_mb > 0:
             jvm.append("-Xmx%dM" % xmx_mb)
         if xms_mb > 0:
@@ -3872,14 +3884,9 @@ def _stellar_pick_frpc_file(names):
     # 只取 StellarFrpc 客户端（排除 StellarLauncher 等其它文件）
     names = [n for n in names if n.lower().startswith("stellarfrpc")]
     plat, arch = _stellar_plat_arch()
-    # 优先精确匹配平台+架构，其次只匹配平台
+    # 只接受当前平台与架构的精确匹配，不能下载其它平台或架构的客户端。
     exact = [n for n in names if plat in n and arch in n]
-    if exact:
-        return exact[0]
-    plat_only = [n for n in names if plat in n]
-    if plat_only:
-        return plat_only[0]
-    return names[0] if names else ""
+    return exact[0] if exact else ""
 
 
 def _stellar_default_frpc_name():
@@ -3926,7 +3933,7 @@ def _stellar_pick_bin_from_archive(zip_path):
             for m in t.getmembers():
                 base = os.path.basename(m.name)
                 if base.lower() == target_name.lower() or base.lower().startswith("stellarfrpc"):
-                    t.extract(m, STELLAR_FRPC_DIR)
+                    t.extract(m, STELLAR_FRPC_DIR, filter="data")
                     extracted = os.path.join(STELLAR_FRPC_DIR, m.name)
                     final = os.path.join(STELLAR_FRPC_DIR, target_name)
                     if extracted != final:
@@ -4564,10 +4571,25 @@ class LaunchThread(QThread):
             # 启动阶段可能正在补全版本文件：中断阻塞中的下载请求，避免取消卡住
             interrupt_active_downloads()
     def request_close(self):
-        """关闭已运行的游戏；尚未创建窗口时直接结束进程。"""
+        """先请求游戏正常退出；超时仍未关闭时强制结束进程树。"""
         if self.proc and self.proc.poll() is None:
             if graceful_close_process(self.proc.pid):
                 self.log_signal.emit(_t("已请求游戏正常退出，等待游戏保存并关闭窗口 ..."))
+                proc = self.proc
+
+                def _force_after_timeout():
+                    try:
+                        proc.wait(timeout=8)
+                        return
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except Exception:
+                        return
+                    self.log_signal.emit(_t("游戏未在限定时间内退出，将强制结束。"))
+                    self.cancel()
+
+                # 非守护线程确保关闭启动器后，超时强杀仍然能够执行。
+                threading.Thread(target=_force_after_timeout).start()
             else:
                 self.log_signal.emit(_t("未找到游戏窗口，将直接结束游戏进程。"))
                 self.cancel()
@@ -4660,7 +4682,7 @@ class DownloadWorker(QThread):
     def cancel_task(self, tid):
         """取消单个任务；若它正在下载，立即打断阻塞中的网络请求。"""
         self._cancel_tids.add(tid)
-        interrupt_active_downloads()
+        interrupt_active_downloads(global_cancel=False)
     @staticmethod
     def _version_dirs(mc_dir, task):
         vr = os.path.join(mc_dir, "versions")
@@ -4706,7 +4728,7 @@ class DownloadWorker(QThread):
             self.status.emit(f"{_t('正在下载')} {name} ...")
             def _cancelled(tid=tid):
                 return self._cancel or tid in self._cancel_tids
-            def make_cb(_cancelled=_cancelled):
+            def make_cb(_cancelled=_cancelled, tid=tid):
                 # 单任务内部的进度状态：mll 按「索引 → 库 → 资源 → 其它」分阶段
                 # 回调，每个阶段都从 0 重新计数，这里按阶段权重合成并保证只增不减，
                 # 进度条才不会来回跳。
@@ -4814,35 +4836,14 @@ class DownloadWorker(QThread):
         self.step.emit("")
         self.status.emit(_t("已取消") if self._cancel else _t("全部完成"))
     def _install_fabric_api(self, fa, mc_dir, name, cancelled):
-        """把选定的 Fabric API 模组下载到游戏目录的 mods 文件夹。"""
+        """把选定的 Fabric API 模组下载到该版本实际使用的 mods 文件夹。"""
         url, fname = fa.get("url"), fa.get("filename")
         if not url or not fname:
             return
         self.step.emit(_t("正在下载 Fabric API ..."))
-        # 普通版本游戏目录就是 <mc>，Fabric 只扫描 <gameDir>/mods；
-        # 之前放到 versions/<版本>/mods 里，游戏根本不会加载。
-        mods = os.path.join(mc_dir, "mods")
-        os.makedirs(mods, exist_ok=True)
+        mods = version_mods_dir(mc_dir, name)
         dst = os.path.join(mods, fname)
-        tmp = dst + ".part"
-        import requests
-        r = requests.get(url, stream=True, timeout=30,
-                         headers={"User-Agent": "LCL-Launcher"})
-        r.raise_for_status()
-        try:
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(65536):
-                    if cancelled():
-                        raise RuntimeError("用户取消下载")
-                    if chunk:
-                        f.write(chunk)
-        except Exception:
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
-            raise
-        os.replace(tmp, dst)
+        _download_to(url, dst, expected=fa, cancelled=cancelled)
     def _install_loader(self, ln, version, mc_dir, name=None, callback=None):
         import shutil
         import minecraft_launcher_lib
@@ -4900,7 +4901,9 @@ class FabricApiQueryWorker(QThread):
                         continue
                     out.append({"version_number": v.get("version_number", ""),
                                 "url": pri[0].get("url", ""),
-                                "filename": pri[0].get("filename", "")})
+                                "filename": pri[0].get("filename", ""),
+                                "size": pri[0].get("size") or 0,
+                                "hashes": pri[0].get("hashes") or {}})
         except Exception:
             pass
         self.done.emit(self.game_version, out)
@@ -5054,12 +5057,20 @@ class ModpackInstallThread(QThread):
             try:
                 with getter(url, headers=ua, stream=True, timeout=60) as r:
                     r.raise_for_status()
+                    try:
+                        expected_size = int(r.headers.get("Content-Length") or 0)
+                    except Exception:
+                        expected_size = 0
+                    received = 0
                     with open(dest + ".part", "wb") as fp:
                         for chunk in r.iter_content(8192):
                             if self._cancel:
                                 raise RuntimeError(_t("已取消导入"))
                             if chunk:
                                 fp.write(chunk)
+                                received += len(chunk)
+                    if not received or (expected_size and received != expected_size):
+                        raise ValueError(_t("下载文件大小校验失败"))
                 os.replace(dest + ".part", dest)
             except RuntimeError:
                 raise
@@ -5651,7 +5662,7 @@ class StellarFrpcProcess(QThread):
                 pass
 # ============ tkinter 界面基础设施 ============
 import tkinter as tk
-from tkinter import ttk, messagebox, font as tkfont
+from tkinter import messagebox, font as tkfont
 
 _THEME_WATCH = []
 
@@ -8303,7 +8314,7 @@ class LaunchPage(Page):
         mc = self.config["minecraft_directory"]
         mp = (self.config.get("modpack_instances") or {}).get(v) or {}
         launch_v = mp.get("launch_version") or v
-        game_dir = os.path.join(mc, mp["dir"]) if mp.get("dir") else mc
+        game_dir = instance_game_dir(mc, v)
         # 从其他启动器拖入的版本，JSON 的 id 可能与文件夹名不同；
         # 不对齐的话补全时会按 id 写出一个“新版本”，这里先修正
         fixed_id = normalize_version_id(mc, launch_v)
@@ -8340,7 +8351,7 @@ class LaunchPage(Page):
         self._procs[key]["window_title"] = win_title
         self._append_log("", key)
         if self.config.get("set_chinese_on_first_launch", True):
-            self._set_lang_cn(mc, key)
+            self._set_lang_cn(game_dir, key)
         # 高级参数：按作用域（全局 / 版本独立）解析出最终启动计划
         plan = build_advanced_plan(v, mc, jp)
         ja = list(plan["jvm"])
@@ -8382,7 +8393,7 @@ class LaunchPage(Page):
             opts["_priority"] = "high"
         ensure_libraries_dir(mc)
         try:
-            os.makedirs(version_mods_dir(mc, launch_v), exist_ok=True)
+            os.makedirs(version_mods_dir(mc, v), exist_ok=True)
         except Exception:
             pass
         vdir = os.path.join(mc, "versions", launch_v)
@@ -8636,7 +8647,13 @@ def _trim_log_for_ai(text, limit=18000):
             seen.add(ln)
             picked.append(ln)
     out = "\n".join(picked)
-    return out[-limit:] if len(out) > limit else out
+    if len(out) <= limit:
+        return out
+    # 错误行和末尾上下文分别保留预算，避免尾部截断把所有报错行再次丢掉。
+    tail_text = "\n".join(tail)[-max(1, limit // 2):]
+    err_budget = max(1, limit - len(tail_text) - 1)
+    err_text = "\n".join(errs)[-err_budget:]
+    return (err_text + "\n" + tail_text)[-limit:]
 
 
 def _read_log_excerpt(path, limit=18000):
@@ -8693,9 +8710,9 @@ def _logshare_upload(log_text, version="", loader=""):
     r = requests.post(LOGSHARE_API + "/v1/log", json=payload, timeout=90)
     try:
         data = r.json()
-    except Exception:
+    except Exception as e:
         raise RuntimeError(_t("LogShare 返回异常（HTTP %s）") % r.status_code
-                           + "：" + str(r.text or "")[:200])
+                           + "：" + str(r.text or "")[:200]) from e
     if not data.get("success"):
         raise RuntimeError(
             _t("LogShare 上传失败：")
@@ -9044,12 +9061,24 @@ class ManagePage(Page):
         if not ok:
             alert(self, _t("重命名失败"), err, "error")
             return
-        # 同步 versions.json 与配置中的实例映射
+        # 同步 versions.json、实例映射与当前选择
+        old = self.selected
+        new = new.strip()
         vd = load_versions()
         vs = vd.get("versions", [])
-        vd["versions"] = [new.strip() if v == self.selected else v for v in vs]
+        vd["versions"] = [new if v == old else v for v in vs]
         save_versions(vd)
-        self.selected = new.strip()
+        cfg = load_config()
+        insts = dict(cfg.get("modpack_instances") or {})
+        changes = {}
+        if old in insts:
+            insts[new] = insts.pop(old)
+            changes["modpack_instances"] = insts
+        if cfg.get("selected_version") == old:
+            changes["selected_version"] = new
+        if changes:
+            update_config(**changes)
+        self.selected = new
         self.refresh()
 
     def delete_selected(self):
@@ -9074,8 +9103,16 @@ class ManagePage(Page):
         vd = load_versions()
         vd["versions"] = [v for v in vd.get("versions", []) if v != name]
         save_versions(vd)
-        if load_config().get("selected_version") == name:
-            update_config(selected_version="")
+        cfg = load_config()
+        insts = dict(cfg.get("modpack_instances") or {})
+        changes = {}
+        if name in insts:
+            insts.pop(name, None)
+            changes["modpack_instances"] = insts
+        if cfg.get("selected_version") == name:
+            changes["selected_version"] = ""
+        if changes:
+            update_config(**changes)
         self.selected = None
         self.refresh()
 
@@ -9438,6 +9475,10 @@ def _cf_versions(mod_id, limit=300):
                         "dependency_type": ("required"
                                             if d.get("relationType") == 1
                                             else "optional")})
+            file_hashes = {}
+            for h in f.get("hashes") or []:
+                if h.get("algo") == 1 and h.get("value"):
+                    file_hashes["sha1"] = h["value"]
             vers.append({
                 "id": str(f.get("id") or ""),
                 "version_number": (f.get("displayName") or f.get("fileName")
@@ -9449,7 +9490,8 @@ def _cf_versions(mod_id, limit=300):
                 "files": [{"primary": True,
                            "url": f.get("downloadUrl") or "",
                            "filename": f.get("fileName") or "mod.jar",
-                           "size": f.get("fileLength") or 0}],
+                           "size": f.get("fileLength") or 0,
+                           "hashes": file_hashes}],
                 "dependencies": deps,
                 "_cf_mod_id": str(mod_id),
                 "_cf_file_id": str(f.get("id") or ""),
@@ -9605,9 +9647,6 @@ def detect_instance_loader(mc_dir, name):
 
 
 def instance_mods_dir(mc_dir, version):
-    mp = (load_config().get("modpack_instances") or {}).get(version) or {}
-    if mp.get("dir"):
-        return os.path.join(mc_dir, mp["dir"], "mods")
     return version_mods_dir(mc_dir, version)
 
 
@@ -9633,6 +9672,7 @@ def list_local_instances(mc_dir):
     if cache["key"] == key and now - cache["time"] < 10:
         return list(cache["value"])
     out = []
+    instances = load_config().get("modpack_instances") or {}
     try:
         names = sorted(os.listdir(vr))
     except Exception:
@@ -9640,7 +9680,10 @@ def list_local_instances(mc_dir):
     for n in names:
         if not os.path.isdir(os.path.join(vr, n)):
             continue
-        mcver, loader, lver = detect_instance_loader(mc_dir, n)
+        mp = instances.get(n) or {}
+        detect_name = mp.get("launch_version") or n
+        mcver, loader, lver = detect_instance_loader(mc_dir, detect_name)
+        mcver = mp.get("mc_version") or mcver
         if not mcver:
             continue
         out.append({"name": n, "mcver": mcver, "loader": loader,
@@ -9681,25 +9724,46 @@ def _sha1_file(path):
         return ""
 
 
-def _download_to(url, dest, on_progress=None):
+def _download_to(url, dest, on_progress=None, expected=None, cancelled=None):
+    """下载到临时文件，校验声明的大小与哈希后原子替换目标文件。"""
+    import hashlib
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = dest + ".part"
-    r = _http_session().get(url, stream=True, headers=_MR_HEADERS, timeout=60)
-    r.raise_for_status()
+    expected = expected or {}
+    hashes = expected.get("hashes") or {}
+    algorithm = "sha512" if hashes.get("sha512") else (
+        "sha1" if hashes.get("sha1") else "")
+    digest = hashlib.new(algorithm) if algorithm else None
+    expected_hash = hashes.get(algorithm, "").lower() if algorithm else ""
     try:
-        total = int(r.headers.get("Content-Length") or 0)
+        expected_size = int(expected.get("size") or 0)
     except Exception:
-        total = 0
+        expected_size = 0
     done = 0
     try:
-        with open(tmp, "wb") as f:
-            for chunk in r.iter_content(65536):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                done += len(chunk)
-                if on_progress and total:
-                    on_progress(min(99, int(done * 100 / total)))
+        with _http_session().get(url, stream=True, headers=_MR_HEADERS,
+                                 timeout=60) as r:
+            r.raise_for_status()
+            try:
+                total = int(r.headers.get("Content-Length") or 0)
+            except Exception:
+                total = 0
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(65536):
+                    if cancelled and cancelled():
+                        raise RuntimeError("用户取消下载")
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
+                    done += len(chunk)
+                    if on_progress and total:
+                        on_progress(min(99, int(done * 100 / total)))
+        if not done or (total and done != total) or (expected_size and done != expected_size):
+            raise RuntimeError(_t("下载文件大小校验失败，请重新下载。"))
+        if expected_hash and digest.hexdigest().lower() != expected_hash:
+            raise RuntimeError(_t("下载文件哈希校验失败，请重新下载。"))
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -10021,14 +10085,16 @@ class StoreView(tk.Frame):
         self.status.configure(text=_t("正在获取列表 ..."), fg=C("muted"))
         ptype, off, q = self.project_type, self._offset, self._query
         src = self.source
+        seq = getattr(self, "_search_seq", 0) + 1
+        self._search_seq = seq
 
-        def _ok(data, _src=src, _append=append):
-            if _src != self.source:
-                return  # 来源已切换，丢弃过期结果
+        def _ok(data, _src=src, _append=append, _seq=seq):
+            if _src != self.source or _seq != self._search_seq:
+                return  # 来源或查询已变化，丢弃过期结果
             self._on_search_ok(data, _append)
 
-        def _err(err, _src=src):
-            if _src != self.source:
+        def _err(err, _src=src, _seq=seq):
+            if _src != self.source or _seq != self._search_seq:
                 return
             self._on_search_err(err)
 
@@ -10511,7 +10577,8 @@ class StoreView(tk.Frame):
                 raise RuntimeError(
                     _t("该文件没有可用下载地址（作者可能禁止了第三方下载）。"))
             return _download_to(u, dst,
-                                lambda p: _ui_call(self._on_dl_progress, p))
+                                lambda p: _ui_call(self._on_dl_progress, p),
+                                expected=f)
 
         _run_bg(_job, lambda path: self._on_dl_ok(path), self._on_dl_err)
 
@@ -10809,7 +10876,7 @@ class ModManagerView(tk.Frame):
             dst = os.path.join(os.path.dirname(it["file"]), fname)
             _ui_call(self._set_status,
                      _t("正在更新 %d/%d：%s") % (idx, total, fname))
-            _download_to(url, dst)
+            _download_to(url, dst, expected=f)
             old = it["file"]
             if os.path.abspath(dst) != os.path.abspath(old) and os.path.isfile(old):
                 os.remove(old)
@@ -11435,25 +11502,22 @@ class DownloadPage(Page):
         return None
 
     def _queue_index(self, tid):
-        for i in range(self.queue_list.size()):
-            if i < len(self.tasks) and self.tasks[i].get("_tid") == tid:
+        visible = [t for t in self.tasks if not t.get("_removed")]
+        for i, t in enumerate(visible):
+            if t.get("_tid") == tid:
                 return i
         return -1
 
     def _remove_queue_item(self, tid):
-        for i, t in enumerate(self.tasks):
-            if t.get("_tid") == tid:
-                if 0 <= i < self.queue_list.size():
-                    self.queue_list.delete(i)
-                break
+        i = self._queue_index(tid)
+        if 0 <= i < self.queue_list.size():
+            self.queue_list.delete(i)
 
     def _set_queue_text(self, tid, text):
-        for i, t in enumerate(self.tasks):
-            if t.get("_tid") == tid:
-                if 0 <= i < self.queue_list.size():
-                    self.queue_list.delete(i)
-                    self.queue_list.insert(i, text)
-                break
+        i = self._queue_index(tid)
+        if 0 <= i < self.queue_list.size():
+            self.queue_list.delete(i)
+            self.queue_list.insert(i, text)
 
     def _refresh_active_list(self):
         """任务列表常驻显示全部任务（等待/下载中/已完成/失败/已取消）。"""
@@ -11490,8 +11554,9 @@ class DownloadPage(Page):
         sel = self.queue_list.curselection()
         if not sel:
             return
-        if sel[0] < len(self.tasks):
-            self._remove_task(self.tasks[sel[0]].get("_tid"))
+        visible = [t for t in self.tasks if not t.get("_removed")]
+        if sel[0] < len(visible):
+            self._remove_task(visible[sel[0]].get("_tid"))
 
     def _remove_task(self, tid):
         t = self._task_by_tid(tid)
@@ -12381,7 +12446,7 @@ class SettingsPage(Page):
 
     def _apply_scope(self):
         version_mode = (self._scope == "version")
-        for k, g in self._groups.items():
+        for g in self._groups.values():
             if version_mode:
                 g["state"].pack(side="right")
             else:
@@ -12576,6 +12641,11 @@ class SettingsPage(Page):
             self.mem_warn.configure(text="")
             return True, ""
         xmx = _mb_from_text(self.v_xmx.get())
+        xms = _mb_from_text(self.v_xms.get())
+        if xmx > 0 and xms > xmx:
+            txt = _t("初始堆不能大于最大堆，请调整 Xms 或 Xmx。")
+            self.mem_warn.configure(text=txt, fg=C("red1"))
+            return False, txt
         if xmx <= 0:
             self.mem_warn.configure(text="")
             return True, ""
@@ -12866,12 +12936,12 @@ class SettingsPage(Page):
                 download_source=("mirror" if self.source_combo.current() == 0
                                  else "official"))
             self.config = load_config()
+            set_download_source(self.config.get("download_source", "mirror"))
             mc = self.config["minecraft_directory"]
-            try:
-                os.makedirs(mc, exist_ok=True)
-                ensure_minecraft_dir(mc)
-            except Exception:
-                pass
+            os.makedirs(mc, exist_ok=True)
+            ok, err = ensure_minecraft_dir()
+            if not ok:
+                raise RuntimeError(err)
             self._refresh_preview()
             alert(self, _t("已保存"), _t("设置已保存。"))
         except Exception as e:
@@ -13854,6 +13924,26 @@ class MultiplayerPage(Page):
         self.stellar_log.append(_t("已断开隧道连接。"))
         self.stellar_status.configure(text=_t("隧道已停止"))
 
+    def shutdown(self):
+        """启动器退出时停止联机线程及其子进程，不触碰已销毁的控件。"""
+        self._relogin_tried = True
+        if self._state_thread:
+            self._state_thread.stop()
+            self._state_thread = None
+        if self._scan_timer is not None:
+            try:
+                self.after_cancel(self._scan_timer)
+            except Exception:
+                pass
+            self._scan_timer = None
+        self._terra_port = None
+        if isinstance(self._task, TerraStartThread):
+            self._task.terminate()
+        self._task = None
+        if self._frpc:
+            self._frpc.stop()
+            self._frpc = None
+
     def _stellar_logout(self):
         if not confirm(self, _t("退出登录"), _t("确定退出恒星账号登录吗？")):
             return
@@ -13896,15 +13986,12 @@ def _pick_update_asset(assets):
 
     def rank(a):
         name = str(a.get("name") or "").lower()
-        # 主程序 exe 排到最前，避免选到附带的 DLLFix.exe
-        if "lightningcraftlauncher" in name:
-            base = -1
-        else:
-            base = 0
+        # 先严格按运行方式选扩展名，再优先主程序，避免元组权重相加造成并列。
+        main_rank = 0 if "lightningcraftlauncher" in re.sub(r"[^a-z0-9]", "", name) else 1
         for i, ext in enumerate(prefer):
             if name.endswith(ext):
-                return base + i
-        return 9
+                return i, main_rank
+        return len(prefer), main_rank
     usable = [a for a in assets
               if a.get("browser_download_url") and not is_sidecar(a)]
     return sorted(usable, key=rank)[0] if usable else None
@@ -14457,7 +14544,7 @@ class MainWindow(tk.Tk):
         self.launch_page = self.pages["launch"]
         self.launch_page.on_java_missing = self._on_java_missing
         self._pending_update = ""
-        for k, p in self.pages.items():
+        for p in self.pages.values():
             p.place(x=0, y=0, relwidth=1, relheight=1)
             p.place_forget()
 
@@ -14553,6 +14640,7 @@ class MainWindow(tk.Tk):
             return
         try:
             self.launch_page.shutdown()
+            self.pages["multiplayer"].shutdown()
         except Exception:
             pass
         try:
@@ -14571,6 +14659,7 @@ class MainWindow(tk.Tk):
         try:
             lp.kill_game()
             lp.shutdown()
+            self.pages["multiplayer"].shutdown()
         except Exception:
             pass
         self.destroy()
@@ -14578,6 +14667,7 @@ class MainWindow(tk.Tk):
 
 def main():
     _log_write("启动 LCL %s" % APP_VERSION)
+    set_download_source(load_config().get("download_source", "mirror"))
     try:
         patch_requests_mirror()
     except Exception:
