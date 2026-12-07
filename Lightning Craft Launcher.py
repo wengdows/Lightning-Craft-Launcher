@@ -2094,7 +2094,7 @@ def _version_java_info(v):
     vr = os.path.join(mc, "versions")
     name, seen = v, set()
     for _ in range(6):
-        if not name or os.path.basename(name) != name or name in seen:
+        if not isinstance(name, str) or not name or os.path.basename(name) != name or name in seen:
             break
         seen.add(name)
         p = os.path.join(vr, name, name + ".json")
@@ -2102,6 +2102,8 @@ def _version_java_info(v):
             with open(p, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception:
+            break
+        if not isinstance(data, dict):
             break
         jv = data.get("javaVersion") or {}
         maj = jv.get("majorVersion")
